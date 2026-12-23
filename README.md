@@ -1,0 +1,77 @@
+# Mobile Agents in Rust over A2A, Local Gemma 4 Edition
+
+Mobile agents in the manner of IBM's Java Aglets: one course agent carries its own state from host to host, using the library host to research on Wikipedia, the review host to get its research judged, and the press host to write and publish a course, then goes home. Hosts move agents over A2A v1.0 with the official Rust crates from [a2a-rs](https://github.com/a2aproject/a2a-rs), and every model call goes to Gemma 4 served by llama.cpp on the local machine. No Python, no cloud project and no API key.
+
+Sibling of [multi-agent-loop-gemma4-local-rust](https://github.com/xbill9/multi-agent-loop-gemma4-local-rust), which does the same course-building work with an orchestrator calling three fixed agents. Here one agent travels to the services instead.
+
+Measured on host `pika`: Core i5-1340P, Iris Xe, rustc 1.100.1, a2a-lf 0.4.4, a2a-server-lf 0.6.1, a2a-client-lf 0.3.1, 2026-12-22.
+
+---
+
+#### Findings
+
+**All 24 mobility checks pass** (`make run-nollm`, then `make mobility`, 7.8 seconds): dispatch along a three-host tour and back, retract to home and resume, clone (both copies finish), a message read at the next step boundary, and deactivation to disk that survives a restart of the host, then activation from it. These use model-free tourist agents.
+
+**Course agents complete the full route** (`results/smoke-irisxe.jsonl`, two of the six smoke topics, Gemma 4 E2B on the Iris Xe):
+
+| Topic | Route | Rounds | Verdict | Seconds | Bytes on the last hop | Handoff time, total |
+| :--- | :--- | ---: | :--- | ---: | ---: | ---: |
+| the history of the Erie Canal | :8001 → :8002 → :8003 → :8000 | 1 | pass | 214.5 | 13,472 | 94.4 ms |
+| how vaccines train the immune system | :8001 → :8002 → :8003 → :8000 | 1 | pass | 230.9 | 13,733 | 20.2 ms |
+
+The agent leaves home at about 700 bytes and arrives home with its research, verdict and course at about 13.5 KB. Moving it costs milliseconds; the run time is the model's. The other four topics in `make smoke` are not run yet.
+
+**17 unit tests** cover the envelope, judge verdicts, course scoring, the Gemma client, the Wikipedia tool, and whole agent journeys over fake hosts that serialise the agent at every hop.
+
+---
+
+#### How It Works
+
+| Host | Port | Service it offers visiting agents |
+| :--- | ---: | :--- |
+| `home` | 8000 | Web app, launches agents, keeps the registry of where each one is |
+| `library` | 8001 | `wikipedia`: search, introductions of the top three articles |
+| `review` | 8002 | `judge`: a pass/fail verdict constrained by a JSON schema |
+| `press` | 8003 | `publish`: stores the finished course |
+| llama-server | 8080 | Gemma 4, OpenAI-compatible API |
+
+- **An agent is a state machine.** Each `step` does one unit of work with the services of the host it is on and returns `Continue`, `Wait`, `Dispatch` or `Finish`. It is serialised only between steps, so a control request reaches it there.
+- **State travels; code does not.** The envelope is JSON with a SHA-256 digest, a wire version, and limits of 1 MiB and 64 hops. Its `kind` tag picks the behaviour on arrival, so every host is built with the same agent types.
+- **Every host is an A2A agent.** Each operation is one message whose data part names it: `arrive`, `retract`, `clone`, `message`, `deactivate`, `activate`, `launch`, `list`, `where`, `snapshot`, `report`. The home host forwards requests for an agent to wherever the registry last saw it.
+- **The course agent loops.** Research, then judge; a failed verdict sends it back to the library, up to `MAX_ROUNDS` (default 3). Sending it the message `stop` makes it build from what it has.
+
+---
+
+#### Run It
+
+You need llama.cpp, the Gemma 4 E2B exact Q4_0 GGUF ([xbill9/gemma-4-E2B-it-qat-q4_0-exact-gguf](https://huggingface.co/xbill9/gemma-4-E2B-it-qat-q4_0-exact-gguf)), a Rust toolchain with edition 2024, and `jq` for the mobility tests.
+
+`serve.sh e2b|e4b [1650ti|irisxe]` picks the hardware: `1650ti` (CUDA on a 4 GB GTX 1650 Ti) when `nvidia-smi` is present, else `irisxe` (Vulkan on an Intel iGPU, E2B only). Override `LLAMA_SERVER_BIN` and `MODEL_PATH` if your files live elsewhere.
+
+```bash
+make serve          # Gemma 4 E2B on :8080
+make run            # build, then the four hosts; web app at http://localhost:8000
+make smoke          # in a second terminal: six course agents, scored by code
+make run-nollm      # the hosts without a model ...
+make mobility       # ... and the 24 mobility checks against them
+make check          # fmt, clippy -D warnings, unit tests
+make stop
+```
+
+The `aglet` CLI talks to the home host (`AGLET_HOME`, default http://localhost:8000) and accepts id prefixes:
+
+```bash
+target/release/aglet launch "Create a short course about the Erie Canal."
+target/release/aglet tour http://localhost:8001 http://localhost:8002 --linger 10
+target/release/aglet list | where ID | snapshot ID | wait ID
+target/release/aglet retract ID | clone ID | deactivate ID | activate ID
+target/release/aglet message ID "text"
+```
+
+Every host also serves `GET /aglets` and `GET /aglets/{id}`. Logs are in `logs/`; deactivated agents and published courses are in `store/<host>/`.
+
+---
+
+#### License
+
+Apache 2.0. The frontend comes from [GoogleCloudPlatform/devrel-demos](https://github.com/GoogleCloudPlatform/devrel-demos) by way of multi-agent-loop.
