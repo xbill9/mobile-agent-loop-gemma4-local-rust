@@ -1,16 +1,26 @@
 # CLAUDE.md
 
+This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
+
 Mobile agents in the manner of IBM's Java Aglets, in Rust over A2A, on local Gemma 4. Sibling of `~/multi-agent-loop-gemma4-local-rust`: the same course-building work (research, judge, write) and the same frontend, but done by one agent that travels between hosts instead of an orchestrator calling three agents.
 
 ## Commands
 
 `make check` (fmt, clippy `-D warnings`, unit tests), `make serve`, `make run` (four hosts), `make run-nollm` + `make mobility` (24 checks of dispatch, retract, clone, message, deactivate/restart/activate with model-free tourist agents, about 8 s), `make smoke` (six course agents through :8000, scored by code), `make stop`.
 
+- One test: `cargo test --release <name>` (e.g. `cargo test --release aglet::tests`). Tests live in `aglet`, `envelope`, `pipeline`, `gemma`, `wiki`; `host.rs` and the binaries have none, so host behaviour is covered only by `make mobility` and `make smoke`.
+- `make serve M=e4b` picks the model; `./serve.sh e2b|e4b [1650ti|irisxe]` picks hardware (default 1650ti if `nvidia-smi` exists, else irisxe, which is E2B only). The 1650ti paths come from `~/gemma4-dev/local-llamacpp-1650ti-*/tpu.env`.
+- `make smoke` takes `APP_URL`, `SMOKE_REPS`, `SMOKE_OUT` (JSONL; past runs are in `results/`).
+- Logs: `logs/<host>.log`, `logs/server-<M>.log`. `RUST_LOG` filters (default `info`).
+
 ## Layout
 
 - `src/envelope.rs`: what travels. JSON via serde, SHA-256 digest, wire version, size and hop limits. Code does not travel (weak mobility): the `Aglet` enum's `kind` tag picks behaviour on arrival, so every host must be built with the same agent types.
 - `src/aglet.rs`: agents are state machines. `step` does one unit of work with the host's `Services` and returns an `Action` (`Continue`, `Wait`, `Dispatch`, `Finish`). Serialisation happens only between steps. `CourseAglet` goes where the service it needs is; `Tourist` is model-free, for the mobility tests. Unit tests run whole journeys over fake hosts, serialising at every hop.
 - `src/host.rs`: the `AgletContext`. One A2A agent per host; operations are data parts `{"op": ...}`. The home host keeps the registry and forwards requests for agents elsewhere.
+- `CourseAglet` phases: Research (library) → Judge (review) → Build/publish (press) → home, looping back to Research on a failed verdict up to `MAX_ROUNDS` (default 3). It finds hosts through its `Itinerary`, the library/review/press URLs the launching host had (`LIBRARY_URL`, `REVIEW_URL`, `PRESS_URL`), so there is no service discovery.
+- `src/gemma.rs`: llama-server chat client (`GEMMA_API`, `GEMMA_MODEL`, `GEMMA_RETRY_EMPTY`). `src/wiki.rs`: the `search_wikipedia` tool. `src/pipeline.rs`: pure logic shared with the sibling: judge verdict schema/parsing and the course scoring `smoke` uses. `src/a2a_util.rs`: serving a handler as an A2A agent and calling one (`Remote`, `Reply`).
+- HTTP beyond A2A: every host serves `GET /aglets` and `GET /aglets/{id}`; `--web` (home) also serves `frontend/` and `POST /api/chat_stream`, which launches a course agent and streams its journey as NDJSON.
 - Binaries: `host`, `aglet` (CLI, accepts id prefixes), `smoke`. Ports: home 8000 (web), library 8001 (wikipedia), review 8002 (judge), press 8003 (publish), llama-server 8080.
 
 ## Gotchas
@@ -20,6 +30,8 @@ Mobile agents in the manner of IBM's Java Aglets, in Rust over A2A, on local Gem
 - `Wait` ends early on a control request or a message.
 - The travelling envelope rides in the A2A data part as a JSON string: the data part is a protobuf `Struct`, which would turn its integers into floats. Numbers read from op data parts use `as_f64`.
 - `store/<host>/` holds deactivated agents (they survive a restart) and published courses; it is gitignored.
+- `pipeline::forced_fail` documents `JUDGE_FAIL_FIRST=1`, but nothing reads that variable or calls the function in this repo.
+- Envelope limits: `MAX_BYTES` 1 MiB, `MAX_HOPS` 64, `WIRE_VERSION` 1 (`src/envelope.rs`). A course envelope is about 13 KB by the last hop.
 - `scripts/mobility.sh` restarts the review host in test 5; run it against `make run-nollm` hosts.
 
 ## Rust
