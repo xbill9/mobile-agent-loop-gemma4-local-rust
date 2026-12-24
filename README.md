@@ -91,6 +91,26 @@ target/release/aglet message ID stop                            # it comes home 
 - A visitor sees only what the host opened: `host --allow-file PATH`, `--allow-snmp HOST:PORT`, and process names where `specs` is offered. The SNMP community (`SNMP_COMMUNITY`, default `public`) stays on the host.
 - SNMP is v2c GET only: no traps, SET or v3.
 
+#### Across Clouds
+
+The same host binary is meant to run on one VM in each of GCP, AWS and Azure, with one agent moving between them in the middle of its work. Everything below runs today with three hosts on one machine (`make clouds`); the deployment to real VMs is not in this repo yet.
+
+```bash
+aglet hosts                                         # load and memory of every host
+aglet cloud                                         # an agent visits each: cloud, region, machine, time per hop
+aglet count 20000000 --at $AWS                      # a long job: count primes, a chunk per step
+aglet drain $AWS --to $AZURE                        # empty a host; its agents go on at the other
+aglet count 1000000000 --at $AWS --roam load        # a job that moves itself to a less busy host
+```
+
+- **Signed requests.** With `--key` and `--peers`, every request and reply is signed (Ed25519), names the host it is for, and is accepted once. Unknown keys are refused. A host will not bind beyond this machine without them. `aglet keygen NAME FILE --url URL` makes a key and prints its entry for the peers file, a JSON list. Signing is not encryption: use TLS or a private network between machines. Every peer is fully trusted.
+- **A move leaves one agent.** The sender records the move, sends the same bytes until the answer is known, and the destination keeps a receipt on disk, so a repeat is recognised. If the destination never answers again the move stays in doubt; `aglet abandon ID` holds the agent where it was, at the risk of a second copy.
+- **A crash loses no agent.** Each is saved before every step and resumes when its host restarts. The step that was cut short is done again, so a step with an outside effect (`exec`) can happen twice.
+- **The cloud is read from instance metadata:** provider, region, zone and machine type; never credentials, project or account ids. `--cloud PROVIDER:REGION:MACHINE` declares one instead.
+- **The job checks itself.** The prime count is known in advance (1,270,607 below 20 million), and the agent carries which host counted which range, so work lost or repeated in a move would show.
+
+`make clouds` moves the job by draining, kills hosts with `kill -9` in the middle of a job and of a move, and drops the reply to a move with a proxy.
+
 #### Run It
 
 You need llama.cpp, the Gemma 4 E2B exact Q4_0 GGUF ([xbill9/gemma-4-E2B-it-qat-q4_0-exact-gguf](https://huggingface.co/xbill9/gemma-4-E2B-it-qat-q4_0-exact-gguf)), a Rust toolchain with edition 2024, and `jq` for the mobility tests.
@@ -103,6 +123,7 @@ make run            # build, then the four hosts; web app at http://localhost:80
 make smoke          # in a second terminal: six course agents, scored by code
 make run-nollm      # the hosts without a model ...
 make mobility       # ... and the 24 mobility checks against them
+make clouds         # three signed hosts of its own as stand-in clouds
 make monitor        # ... and the monitor agents; SNMP too with SNMP_TARGET=HOST:PORT set for both
 make samples        # ... and the four sample agents
 make check          # fmt, clippy -D warnings, unit tests

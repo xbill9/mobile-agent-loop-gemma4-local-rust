@@ -19,6 +19,8 @@ pub enum Task {
     Weather { city: String },
     /// Needs `specs`.
     Specs,
+    /// Which cloud the host is in, and what the machine has.
+    Cloud,
     /// Needs `exec`, and the command on the host's allow list.
     Exec { command: String },
 }
@@ -75,6 +77,14 @@ impl Errand {
                 need("specs")?;
                 s.specs()
             }
+            Task::Cloud => {
+                let specs = s.specs()?;
+                let n = |k| crate::specs::number(&specs, k);
+                Ok(
+                    json!({"cloud": s.cloud(), "cpus": n("cpus"), "load1": n("load1"),
+                    "mem_total_kb": n("hrMemorySize"), "mem_available_kb": n("memAvailableKB")}),
+                )
+            }
             Task::Exec { command } => {
                 need("exec")?;
                 s.exec(command).await
@@ -112,11 +122,28 @@ impl Errand {
         }
     }
 
+    /// A stop that cannot be reached is an outcome too.
+    pub fn undeliverable(&mut self, to: &str, why: &str) -> bool {
+        if self.stops.get(self.next).map(String::as_str) != Some(to) {
+            return false;
+        }
+        self.outcomes.push(Outcome {
+            host: to.to_string(),
+            url: to.to_string(),
+            at: crate::envelope::now(),
+            value: None,
+            error: Some(format!("could not get there: {why}")),
+        });
+        self.next += 1;
+        true
+    }
+
     pub fn status_line(&self) -> String {
         let task = match &self.task {
             Task::Hello { .. } => "hello",
             Task::Weather { .. } => "weather",
             Task::Specs => "specs",
+            Task::Cloud => "cloud",
             Task::Exec { .. } => "exec",
         };
         if self.next < self.stops.len() {

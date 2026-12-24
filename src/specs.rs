@@ -104,6 +104,11 @@ pub fn collect(up: Duration) -> anyhow::Result<Value> {
     ]))
 }
 
+/// A numeric reading, or 0.
+pub fn number(reading: &Value, name: &str) -> f64 {
+    get(reading, name).and_then(Value::as_f64).unwrap_or(0.0)
+}
+
 pub fn get<'a>(reading: &'a Value, name: &str) -> Option<&'a Value> {
     reading
         .as_array()?

@@ -9,17 +9,21 @@
 
 pub mod a2a_util;
 pub mod aglet;
+pub mod cloud;
 pub mod envelope;
 pub mod errand;
 pub mod exec;
 pub mod gemma;
 pub mod host;
+pub mod identity;
 pub mod monitor;
 pub mod observe;
 pub mod pipeline;
 pub mod specs;
+pub mod store;
 pub mod weather;
 pub mod wiki;
+pub mod worker;
 
 /// Env var with a default; an empty value counts as unset.
 pub fn env_or(key: &str, default: &str) -> String {

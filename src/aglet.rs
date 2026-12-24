@@ -18,6 +18,7 @@ use anyhow::Context;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use crate::cloud::Cloud;
 use crate::errand::Errand;
 use crate::gemma::{self, Turn};
 use crate::monitor::{Monitor, Reading, Subject};
@@ -25,6 +26,7 @@ use crate::pipeline::{
     BuilderContext, Round, Verdict, builder_message, judge_message, researcher_message,
 };
 use crate::wiki;
+use crate::worker::{HostStatus, Worker};
 
 /// What a host offers the agent running on it. The services a host lists
 /// (`has`) are the reason an agent travels there.
@@ -50,6 +52,10 @@ pub trait Services: Sync {
     fn weather(&self, city: &str) -> impl Future<Output = anyhow::Result<Value>> + Send;
     /// Specs of the machine this host runs on.
     fn specs(&self) -> anyhow::Result<Value>;
+    /// The cloud this host runs in.
+    fn cloud(&self) -> Cloud;
+    /// This host and every other it knows that answers.
+    fn survey(&self) -> impl Future<Output = Vec<HostStatus>> + Send;
     /// Run a command line this host allows.
     fn exec(&self, command: &str) -> impl Future<Output = anyhow::Result<Value>> + Send;
     /// Look at a file, a process or an SNMP object. With a needle, a file's
@@ -94,6 +100,7 @@ pub enum Aglet {
     Tourist(Tourist),
     Errand(Errand),
     Monitor(Monitor),
+    Worker(Worker),
 }
 
 impl Aglet {
@@ -103,6 +110,7 @@ impl Aglet {
             Aglet::Tourist(_) => "tourist",
             Aglet::Errand(_) => "errand",
             Aglet::Monitor(_) => "monitor",
+            Aglet::Worker(_) => "worker",
         }
     }
 
@@ -119,6 +127,27 @@ impl Aglet {
             Aglet::Tourist(t) => Ok(t.step(mail, s)),
             Aglet::Errand(e) => Ok(e.step(mail, s).await),
             Aglet::Monitor(m) => m.step(mail, s).await,
+            Aglet::Worker(w) => w.step(mail, s).await,
+        }
+    }
+
+    /// The host at `to` did not take the agent. True if it can go on here;
+    /// false holds it here until it is activated.
+    pub fn undeliverable(&mut self, to: &str, why: &str) -> bool {
+        match self {
+            Aglet::Errand(e) => e.undeliverable(to, why),
+            Aglet::Worker(w) => w.undeliverable(to),
+            _ => false,
+        }
+    }
+
+    /// The host at `from` is closing and the agent is moved to `to`: an agent
+    /// that belongs at `from` now belongs at `to`.
+    pub fn relocate(&mut self, from: &str, to: &str) {
+        if let Aglet::Monitor(m) = self
+            && m.post == from
+        {
+            m.post = to.to_string();
         }
     }
 
@@ -137,6 +166,7 @@ impl Aglet {
             Aglet::Tourist(t) => t.status_line(),
             Aglet::Errand(e) => e.status_line(),
             Aglet::Monitor(m) => m.status_line(),
+            Aglet::Worker(w) => w.status_line(),
         }
     }
 
@@ -147,6 +177,7 @@ impl Aglet {
             Aglet::Tourist(t) => json!({ "visits": t.visits, "postcards": t.postcards }),
             Aglet::Errand(e) => e.result(),
             Aglet::Monitor(m) => m.result(),
+            Aglet::Worker(w) => w.result(),
         }
     }
 }
@@ -539,6 +570,24 @@ mod tests {
         fn specs(&self) -> anyhow::Result<Value> {
             Ok(json!([{"name": "sysName", "value": self.host_name()}]))
         }
+        fn cloud(&self) -> Cloud {
+            Cloud::declared("test")
+        }
+        /// Every fake host, the last one idle and the others busy.
+        async fn survey(&self) -> Vec<HostStatus> {
+            ["home", "library", "review", "press"]
+                .map(|name| HostStatus {
+                    name: name.into(),
+                    url: format!("http://{name}"),
+                    provider: "test".into(),
+                    load1: if name == "press" { 0.0 } else { 4.0 },
+                    cpus: 2.0,
+                    mem_available_kb: 1.0,
+                    services: vec!["compute".into()],
+                    draining: false,
+                })
+                .to_vec()
+        }
         async fn exec(&self, _c: &str) -> anyhow::Result<Value> {
             anyhow::bail!("not allowed here")
         }
@@ -568,9 +617,9 @@ mod tests {
         };
         vec![
             mk("http://home", &[]),
-            mk("http://library", &["wikipedia"]),
+            mk("http://library", &["wikipedia", "compute"]),
             mk("http://review", &["judge"]),
-            mk("http://press", &["publish"]),
+            mk("http://press", &["publish", "compute"]),
         ]
     }
 
@@ -741,5 +790,33 @@ mod tests {
         assert_eq!(r["checks"], 5);
         assert_eq!(r["alerts"].as_array().unwrap().len(), 1);
         assert_eq!(r["alerts"][0]["kind"], "satisfied");
+    }
+
+    #[tokio::test]
+    async fn worker_moves_to_the_idle_host_and_counts_everything_once() {
+        let mut w = Worker::new(
+            "http://home",
+            Some("http://library"),
+            1000,
+            100,
+            Some(crate::worker::Roam::Load),
+        );
+        w.look_every = 0;
+        let env = Envelope::new("http://home", Aglet::Worker(w));
+        let (route, env) = travel(env, &hosts(vec![])).await;
+        assert_eq!(
+            route,
+            [
+                "http://home",
+                "http://library",
+                "http://press",
+                "http://home"
+            ]
+        );
+        let r = env.agent.result();
+        assert_eq!(
+            (&r["primes"], &r["shares_add_up"]),
+            (&json!(168), &json!(true))
+        );
     }
 }

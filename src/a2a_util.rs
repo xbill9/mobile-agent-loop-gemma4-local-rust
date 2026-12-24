@@ -249,6 +249,19 @@ pub async fn serve(
     Ok(())
 }
 
+/// The remote agent's own answer that it did not do what was asked. Any other
+/// error leaves open whether it did.
+#[derive(Debug)]
+pub struct Refused(pub String);
+
+impl std::fmt::Display for Refused {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Refused {}
+
 /// A connected remote agent.
 pub struct Remote {
     pub name: String,
@@ -300,7 +313,7 @@ impl Remote {
             .map_err(|e| anyhow::anyhow!("{}: {e}", self.name))?;
         match resp {
             SendMessageResponse::Task(t) => {
-                task_reply(&t).map_err(|e| anyhow::anyhow!("{}: {e}", self.name))
+                task_reply(&t).map_err(|e| Refused(format!("{}: {e}", self.name)).into())
             }
             SendMessageResponse::Message(m) => Ok(message_reply(&m.parts)),
         }

@@ -8,16 +8,23 @@
 //!     aglet exec "df -h" [URL...]       (only command lines the host allows)
 //!     aglet monitor file.string /var/log/app.log "[error]" --poll 300 [--at URL] [--exec "uptime"]
 //!     aglet update ID --parm1 "[warning]" --poll 600     aglet alerts ID [--follow]
+//!     aglet cloud | hosts              which cloud each host is in; its load and memory
+//!     aglet count 20000000 --at URL [--roam load|memory]     a long job that can be moved
+//!     aglet drain URL --to URL | undrain URL     empty a host; its agents go on elsewhere
+//!     aglet keygen NAME FILE [--url URL]         a key, and its entry for the peers file
 //!     aglet list | where ID | snapshot ID | wait ID
 //!     aglet retract ID | clone ID | deactivate ID [--secs N] | activate ID [--host URL]
 //!     aglet message ID "text"          (a course agent reads "stop" as: build from what you have)
 
+use std::path::PathBuf;
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use anyhow::bail;
 use clap::{Parser, Subcommand};
 use mobile_agent_loop::a2a_util::Remote;
 use mobile_agent_loop::errand::Task;
+use mobile_agent_loop::identity::{self, Identity, Peer};
 use serde_json::{Value, json};
 
 #[derive(Parser)]
@@ -30,7 +37,12 @@ struct Args {
         global = true
     )]
     home: String,
-    /// hello, weather, specs, exec: print the registry entry as JSON.
+    /// Secret key and peers file, for hosts that ask for signed requests.
+    #[arg(long, env = "AGLET_KEY", global = true, requires = "peers")]
+    key: Option<PathBuf>,
+    #[arg(long, env = "AGLET_PEERS", global = true)]
+    peers: Option<PathBuf>,
+    /// hello, weather, specs, cloud, exec: print the registry entry as JSON.
     #[arg(long, global = true)]
     json: bool,
     #[command(subcommand)]
@@ -118,6 +130,48 @@ enum Cmd {
         #[arg(long)]
         follow: bool,
     },
+    /// Visit every known host: its cloud, region and machine, and each hop's time.
+    Cloud {
+        stops: Vec<String>,
+    },
+    /// Ask each host for its load and memory, without sending an agent.
+    Hosts,
+    /// Count the primes below LIMIT with an agent that can be moved mid-job.
+    Count {
+        limit: u64,
+        /// Host to start at (default: here).
+        #[arg(long)]
+        at: Option<String>,
+        /// Numbers per step.
+        #[arg(long, default_value_t = 100_000)]
+        chunk: u64,
+        /// Move to a host with clearly more room: load or memory.
+        #[arg(long)]
+        roam: Option<String>,
+    },
+    /// Empty a host: its agents move to another and carry on. Waits for it.
+    Drain {
+        host: String,
+        #[arg(long)]
+        to: String,
+    },
+    /// Let a drained host take agents again.
+    Undrain {
+        host: String,
+    },
+    /// Give up on a move whose outcome is unknown and hold the agent where it
+    /// was. Only if the destination is gone for good: otherwise there may be two.
+    Abandon {
+        id: String,
+    },
+    /// Make a secret key file; print the public entry for the peers file.
+    Keygen {
+        name: String,
+        file: PathBuf,
+        /// Base URL, for a host.
+        #[arg(long)]
+        url: Option<String>,
+    },
     List,
     Where {
         id: String,
@@ -156,10 +210,12 @@ enum Cmd {
     },
 }
 
+static IDENTITY: OnceLock<Identity> = OnceLock::new();
+
 async fn op(url: &str, data: Value) -> anyhow::Result<Value> {
+    let url = url.trim_end_matches('/');
     let remote = Remote::connect(url).await?;
-    let opname = data["op"].as_str().unwrap_or("").to_string();
-    let r = remote.ask_data(&opname, Some(data)).await?;
+    let r = identity::ask(&remote, IDENTITY.get(), url, data).await?;
     Ok(r.data.unwrap_or(json!({"text": r.text})))
 }
 
@@ -218,6 +274,20 @@ fn show(task: &Task, v: &Value) {
                 );
             }
         }
+        Task::Cloud => {
+            let c = &v["cloud"];
+            println!(
+                "{} {} {} ({})  {} cpus, load {}, {:.1} of {:.1} GiB free",
+                plain(&c["provider"]),
+                plain(&c["region"]),
+                plain(&c["machine"]),
+                plain(&c["source"]),
+                plain(&v["cpus"]),
+                plain(&v["load1"]),
+                v["mem_available_kb"].as_f64().unwrap_or(0.0) / 1048576.0,
+                v["mem_total_kb"].as_f64().unwrap_or(0.0) / 1048576.0,
+            );
+        }
         Task::Exec { .. } => {
             print!("{}{}", plain(&v["stdout"]), plain(&v["stderr"]));
             if v["exit"].as_f64() != Some(0.0) {
@@ -225,6 +295,27 @@ fn show(task: &Task, v: &Value) {
             }
         }
     }
+}
+
+async fn drain(host: &str, to: &str) -> anyhow::Result<()> {
+    let t0 = Instant::now();
+    let r = op(host, json!({"op": "drain", "to": to})).await?;
+    println!(
+        "draining {}: {} agents",
+        plain(&r["host"]),
+        plain(&r["agents"])
+    );
+    let mut left = Vec::new();
+    while t0.elapsed() < Duration::from_secs(120) {
+        let v = op(host, json!({"op": "list"})).await?;
+        left = v["residents"].as_array().cloned().unwrap_or_default();
+        if left.is_empty() {
+            println!("empty after {:.1} s", t0.elapsed().as_secs_f64());
+            return Ok(());
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    bail!("still there: {}", json!(left))
 }
 
 async fn alerts(home: &str, id: &str, follow: bool) -> anyhow::Result<()> {
@@ -278,7 +369,7 @@ async fn errand(home: &str, stops: Vec<String>, task: Task, raw: bool) -> anyhow
         println!("{}", serde_json::to_string_pretty(&done)?);
     } else {
         for o in &outcomes {
-            if matches!(task, Task::Specs | Task::Exec { .. }) {
+            if matches!(task, Task::Specs | Task::Cloud | Task::Exec { .. }) {
                 println!("== {} ({})", plain(&o["host"]), plain(&o["url"]));
             }
             match o["error"].as_str() {
@@ -301,6 +392,17 @@ async fn errand(home: &str, stops: Vec<String>, task: Task, raw: bool) -> anyhow
             }
         }
     }
+    if task == Task::Cloud && !raw {
+        for h in done["handoffs"].as_array().into_iter().flatten() {
+            println!(
+                "{} -> {}: {} bytes in {:.0} ms",
+                plain(&h["from"]),
+                plain(&h["to"]),
+                plain(&h["bytes"]),
+                h["ms"].as_f64().unwrap_or(0.0)
+            );
+        }
+    }
     let failed = outcomes.iter().filter(|o| o["error"].is_string()).count();
     if failed > 0 {
         bail!("{failed} of {} stops failed", outcomes.len());
@@ -312,6 +414,9 @@ async fn errand(home: &str, stops: Vec<String>, task: Task, raw: bool) -> anyhow
 async fn main() -> anyhow::Result<()> {
     let a = Args::parse();
     let home = a.home.trim_end_matches('/').to_string();
+    if let (Some(k), Some(p)) = (&a.key, &a.peers) {
+        let _ = IDENTITY.set(Identity::load(k, p)?);
+    }
     let out =
         match a.cmd {
             Cmd::Launch { request } => {
@@ -382,6 +487,29 @@ async fn main() -> anyhow::Result<()> {
                 op(&home, json!({"op": "update", "id": id, "changes": changes})).await?
             }
             Cmd::Alerts { id, follow } => return alerts(&home, &id, follow).await,
+            Cmd::Cloud { stops } => return errand(&home, stops, Task::Cloud, a.json).await,
+            Cmd::Hosts => op(&home, json!({"op": "survey"})).await?,
+            Cmd::Count {
+                limit,
+                at,
+                chunk,
+                roam,
+            } => {
+                op(
+                    &home,
+                    json!({"op": "launch", "kind": "worker", "limit": limit, "at": at,
+                           "chunk": chunk, "roam": roam}),
+                )
+                .await?
+            }
+            Cmd::Drain { host, to } => return drain(&host, &to).await,
+            Cmd::Undrain { host } => op(&host, json!({"op": "undrain"})).await?,
+            Cmd::Abandon { id } => op(&home, json!({"op": "abandon", "id": id})).await?,
+            Cmd::Keygen { name, file, url } => json!(Peer {
+                name,
+                url,
+                key: identity::keygen(&file)?,
+            }),
             Cmd::List => op(&home, json!({"op": "list"})).await?,
             Cmd::Where { id } => op(&home, json!({"op": "where", "id": id})).await?,
             Cmd::Snapshot { id } => {

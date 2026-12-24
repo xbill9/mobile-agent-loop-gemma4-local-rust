@@ -24,7 +24,9 @@ use axum::{Json, Router, body::Body};
 use clap::Parser;
 use mobile_agent_loop::a2a_util::{self, AgentInfo};
 use mobile_agent_loop::aglet::Itinerary;
+use mobile_agent_loop::cloud::{self, Cloud};
 use mobile_agent_loop::host::{Config, Event, Host};
+use mobile_agent_loop::identity::Identity;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::sync::broadcast::error::RecvError;
@@ -41,7 +43,7 @@ struct Args {
     /// Base URL other hosts use (default http://localhost:PORT).
     #[arg(long)]
     advertise: Option<String>,
-    /// Comma-separated: wikipedia, judge, publish, weather, specs.
+    /// Comma-separated: wikipedia, judge, publish, weather, specs, compute.
     #[arg(long, value_delimiter = ',')]
     services: Vec<String>,
     /// An exact command line visiting agents may run here, e.g. "df -h"; repeat
@@ -61,6 +63,19 @@ struct Args {
         hide_env_values = true
     )]
     snmp_community: String,
+    /// Secret key file (`aglet keygen`). With --peers: only listed peers are
+    /// heard, and everything is signed. Needed to bind beyond this machine.
+    #[arg(long, requires = "peers")]
+    key: Option<PathBuf>,
+    /// JSON list of {name, url, key}, this host and all others.
+    #[arg(long, requires = "key")]
+    peers: Option<PathBuf>,
+    /// Without --peers: another host agents can survey; repeat for more.
+    #[arg(long)]
+    peer: Vec<String>,
+    /// PROVIDER:REGION:MACHINE, instead of asking the cloud's metadata service.
+    #[arg(long)]
+    cloud: Option<String>,
     /// Default: store/NAME beside Cargo.toml.
     #[arg(long)]
     store: Option<PathBuf>,
@@ -180,6 +195,29 @@ async fn main() -> anyhow::Result<()> {
         .unwrap_or_else(|| format!("http://localhost:{}", a.port))
         .trim_end_matches('/')
         .to_string();
+    let identity = match (&a.key, &a.peers) {
+        (Some(k), Some(p)) => Some(Identity::load(k, p)?),
+        _ => None,
+    };
+    let local = a.bind == "localhost"
+        || a.bind
+            .parse()
+            .is_ok_and(|ip: std::net::IpAddr| ip.is_loopback());
+    anyhow::ensure!(
+        local || identity.is_some(),
+        "--bind {} is open to other machines: give --key and --peers",
+        a.bind
+    );
+    anyhow::ensure!(
+        !(a.web && identity.is_some()),
+        "--web takes requests from anyone, so it cannot be used with --peers"
+    );
+    let secured = identity.is_some();
+    let cloud = match &a.cloud {
+        Some(c) => Cloud::declared(c),
+        None => cloud::detect(cloud::METADATA).await,
+    };
+    tracing::info!(?cloud, secured, "starting");
     let mut services: Vec<String> = a.services.into_iter().filter(|s| !s.is_empty()).collect();
     services.retain(|s| s != "exec");
     if !a.allow.is_empty() {
@@ -206,11 +244,17 @@ async fn main() -> anyhow::Result<()> {
         allow_file: a.allow_file,
         allow_snmp: a.allow_snmp,
         snmp_community: a.snmp_community,
+        cloud,
+        identity,
+        peers: a.peer,
     })?;
 
-    let mut routes = Router::new()
-        .route("/aglets", get(list))
-        .route("/aglets/{id}", get(one));
+    let mut routes = Router::new();
+    if !secured {
+        routes = routes
+            .route("/aglets", get(list))
+            .route("/aglets/{id}", get(one));
+    }
     if a.web {
         routes = routes
             .route("/api/chat_stream", post(chat_stream))
@@ -222,8 +266,7 @@ async fn main() -> anyhow::Result<()> {
     let routes = routes.with_state(host.clone());
 
     let h = host.clone();
-    let handler: a2a_util::Handler =
-        Arc::new(move |req, _progress| Box::pin(h.clone().handle(req)));
+    let handler: a2a_util::Handler = Arc::new(move |req, _progress| Box::pin(h.clone().serve(req)));
     let offers = if services.is_empty() {
         "no services".to_string()
     } else {
@@ -240,7 +283,7 @@ async fn main() -> anyhow::Result<()> {
             skill_id: "aglet-host".into(),
             skill_name: "Host mobile agents".into(),
             skill_description: "Send a data part {\"op\": ...}: arrive, launch, retract, deactivate, \
-                                activate, clone, message, update, list, where, snapshot, report."
+                                activate, clone, message, update, status, survey, drain, undrain, list, where, snapshot, report."
                 .into(),
         },
         &format!("{}:{}", a.bind, a.port),
