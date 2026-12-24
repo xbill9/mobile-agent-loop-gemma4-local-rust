@@ -7,7 +7,7 @@ TOPICS = "the history of the Erie Canal" "how vaccines train the immune system" 
   "the basics of photosynthesis" "the French Revolution" "how TCP congestion control works" \
   "the life cycle of stars"
 
-.PHONY: help build serve stop run run-nollm mobility samples smoke lint test check
+.PHONY: help build serve stop run run-nollm mobility monitor samples smoke lint test check
 
 help:
 	@echo "make build          cargo build --release (host, aglet CLI, smoke)"
@@ -16,6 +16,7 @@ help:
 	@echo "make run            build, then start the hosts: home :8000 (web), library :8001, review :8002, press :8003"
 	@echo "make run-nollm      the same without a model, for make mobility"
 	@echo "make mobility       with the hosts going: dispatch, retract, clone, message, deactivate/restart/activate"
+	@echo "make monitor        with the hosts going: monitor agents, live update; SNMP too if SNMP_TARGET=HOST:PORT"
 	@echo "make samples        with the hosts going: hello, weather, specs and exec agents"
 	@echo "make smoke          with make run going: six course agents, scored by code"
 	@echo "make lint | test | check"
@@ -48,13 +49,16 @@ samples:
 	target/release/aglet specs
 	target/release/aglet exec uptime
 
+monitor:
+	scripts/monitor.sh
+
 smoke:
 	target/release/smoke $(TOPICS)
 
 lint:
 	cargo fmt --check
 	cargo clippy --release --all-targets -- -D warnings
-	bash -n serve.sh run_local.sh scripts/mobility.sh
+	bash -n serve.sh run_local.sh scripts/mobility.sh scripts/monitor.sh
 
 test:
 	cargo test --release

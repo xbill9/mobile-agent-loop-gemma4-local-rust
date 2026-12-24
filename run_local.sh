@@ -26,7 +26,9 @@ start() {  # name port [host args...]
 start home 8000 --web
 # Command lines visiting agents may run (aglet exec); hosts bind to 127.0.0.1.
 ALLOW=(--allow uptime --allow "uname -a" --allow "df -h" --allow "free -m")
-start library 8001 --services wikipedia,weather,specs "${ALLOW[@]}"
+# What monitors may look at from the library: one demo log, and one SNMP agent.
+start library 8001 --services wikipedia,weather,specs "${ALLOW[@]}" \
+  --allow-file "$LOGS/demo.log" --allow-snmp "${SNMP_TARGET:-localhost:161}"
 start review 8002 --services judge,specs "${ALLOW[@]}"
 start press 8003 --services publish,specs "${ALLOW[@]}"
 for p in 8000 8001 8002 8003; do

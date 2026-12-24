@@ -14,6 +14,8 @@ pub mod errand;
 pub mod exec;
 pub mod gemma;
 pub mod host;
+pub mod monitor;
+pub mod observe;
 pub mod pipeline;
 pub mod specs;
 pub mod weather;

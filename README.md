@@ -65,6 +65,32 @@ A refusal at one host is recorded as that stop's outcome and the agent travels o
 
 ---
 
+#### Monitor Agents
+
+A monitor travels to one host, stays there, checks one thing every `--poll` seconds and alerts home. The design follows the extensible management agents of W. C. McLean, *Distributed Application Management with Extensible Agents* (M.Sc. thesis, University of Western Ontario, 1999), whose prototype ran on IBM Aglets.
+
+```bash
+target/release/aglet monitor process.maxmin httpd 1 5 --exec uptime
+target/release/aglet monitor file.string "$PWD/logs/demo.log" "[error]" --poll 300
+target/release/aglet monitor snmp.exist localhost:161/1.3.6.1.2.1.1.1.0
+target/release/aglet update ID --parm1 "[warning]" --poll 600   # while it runs
+target/release/aglet alerts ID --follow
+target/release/aglet message ID stop                            # it comes home with its alerts
+```
+
+| Pattern | Satisfied when | `file` (path) | `process` (name) | `snmp` (`HOST:PORT/OID`) |
+| --- | --- | --- | --- | --- |
+| `exist`, `absent` | it is there, or is not | yes | yes | yes |
+| `maxmin MIN MAX` | the number is outside the range | size | count | numeric value |
+| `rate PERCENT` | it changed by more than that since the last check | size | count | numeric value |
+| `string TEXT` | the text is found | last matching line in the final 1 MiB | no | value |
+
+- It alerts when a check becomes satisfied, clears or cannot run, and stays quiet while nothing changes. A new matching log line is a new alert.
+- `--exec` also runs a command line on the host, under the same allow list as `exec`.
+- `update` changes only the fields named, takes effect at once, and is refused whole if the result makes no sense.
+- A visitor sees only what the host opened: `host --allow-file PATH`, `--allow-snmp HOST:PORT`, and process names where `specs` is offered. The SNMP community (`SNMP_COMMUNITY`, default `public`) stays on the host.
+- SNMP is v2c GET only: no traps, SET or v3.
+
 #### Run It
 
 You need llama.cpp, the Gemma 4 E2B exact Q4_0 GGUF ([xbill9/gemma-4-E2B-it-qat-q4_0-exact-gguf](https://huggingface.co/xbill9/gemma-4-E2B-it-qat-q4_0-exact-gguf)), a Rust toolchain with edition 2024, and `jq` for the mobility tests.
@@ -77,6 +103,7 @@ make run            # build, then the four hosts; web app at http://localhost:80
 make smoke          # in a second terminal: six course agents, scored by code
 make run-nollm      # the hosts without a model ...
 make mobility       # ... and the 24 mobility checks against them
+make monitor        # ... and the monitor agents; SNMP too with SNMP_TARGET=HOST:PORT set for both
 make samples        # ... and the four sample agents
 make check          # fmt, clippy -D warnings, unit tests
 make stop

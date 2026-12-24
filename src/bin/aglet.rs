@@ -6,6 +6,8 @@
 //!     aglet tour http://localhost:8001 http://localhost:8002 --linger 10
 //!     aglet hello [--name X] [URL...]   aglet weather CITY   aglet specs [URL...]
 //!     aglet exec "df -h" [URL...]       (only command lines the host allows)
+//!     aglet monitor file.string /var/log/app.log "[error]" --poll 300 [--at URL] [--exec "uptime"]
+//!     aglet update ID --parm1 "[warning]" --poll 600     aglet alerts ID [--follow]
 //!     aglet list | where ID | snapshot ID | wait ID
 //!     aglet retract ID | clone ID | deactivate ID [--secs N] | activate ID [--host URL]
 //!     aglet message ID "text"          (a course agent reads "stop" as: build from what you have)
@@ -68,6 +70,53 @@ enum Cmd {
     Exec {
         command: String,
         stops: Vec<String>,
+    },
+    /// Post an agent at a host to check something every --poll seconds and
+    /// alert home. CHECK is SUBJECT.PATTERN: file, process or snmp, with exist,
+    /// absent, maxmin (MIN MAX), rate (PERCENT) or string (TEXT).
+    Monitor {
+        check: String,
+        /// A path, a process name, or HOST:PORT/OID.
+        attrib: String,
+        #[arg(allow_hyphen_values = true)]
+        parm1: Option<String>,
+        #[arg(allow_hyphen_values = true)]
+        parm2: Option<String>,
+        /// Host to watch from (default: the library host).
+        #[arg(long)]
+        at: Option<String>,
+        #[arg(long, default_value_t = 300)]
+        poll: u64,
+        /// Come home after this many checks (default: when sent "stop").
+        #[arg(long)]
+        checks: Option<u64>,
+        /// Also run this command line, which the host must allow.
+        #[arg(long)]
+        exec: Option<String>,
+    },
+    /// Change a running monitor; fields not named stay as they are.
+    Update {
+        id: String,
+        #[arg(long)]
+        check: Option<String>,
+        #[arg(long)]
+        attrib: Option<String>,
+        #[arg(long, allow_hyphen_values = true)]
+        parm1: Option<String>,
+        #[arg(long, allow_hyphen_values = true)]
+        parm2: Option<String>,
+        #[arg(long)]
+        poll: Option<u64>,
+        /// Command line to run on an alert; "" for none.
+        #[arg(long)]
+        exec: Option<String>,
+    },
+    /// Print a monitor's alerts.
+    Alerts {
+        id: String,
+        /// Keep printing new ones until the agent finishes.
+        #[arg(long)]
+        follow: bool,
     },
     List,
     Where {
@@ -178,6 +227,41 @@ fn show(task: &Task, v: &Value) {
     }
 }
 
+async fn alerts(home: &str, id: &str, follow: bool) -> anyhow::Result<()> {
+    let mut seen = String::new();
+    loop {
+        let v = op(home, json!({"op": "where", "id": id})).await?;
+        if v["id"].is_null() {
+            bail!("no agent {id} in the registry");
+        }
+        for a in v["alerts"].as_array().into_iter().flatten() {
+            // RFC 3339 in UTC sorts as text.
+            let at = plain(&a["at"]);
+            if at <= seen {
+                continue;
+            }
+            println!(
+                "{at} {} {} {}",
+                plain(&a["host"]),
+                plain(&a["kind"]),
+                plain(&a["message"])
+            );
+            match a["action"]["error"].as_str() {
+                Some(e) => println!("  action failed: {e}"),
+                None if a["action"].is_object() => {
+                    show(&Task::Exec { command: "".into() }, &a["action"]);
+                }
+                None => {}
+            }
+            seen = at;
+        }
+        if !follow || v["last_event"] == "finished" {
+            return Ok(());
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+}
+
 /// Launch an errand, wait for it to come home and print what it brought.
 /// Fails if any stop did.
 async fn errand(home: &str, stops: Vec<String>, task: Task, raw: bool) -> anyhow::Result<()> {
@@ -253,6 +337,51 @@ async fn main() -> anyhow::Result<()> {
             Cmd::Exec { command, stops } => {
                 return errand(&home, stops, Task::Exec { command }, a.json).await;
             }
+            Cmd::Monitor {
+                check,
+                attrib,
+                parm1,
+                parm2,
+                at,
+                poll,
+                checks,
+                exec,
+            } => {
+                let mut d = json!({"op": "launch", "kind": "monitor", "spec": {
+                    "command": check, "attrib": attrib, "poll": poll.to_string(),
+                    "parm1": parm1.unwrap_or_default(), "parm2": parm2.unwrap_or_default(),
+                    "action": exec.unwrap_or_default()}});
+                if let Some(at) = at {
+                    d["at"] = json!(at);
+                }
+                if let Some(n) = checks {
+                    d["checks"] = json!(n);
+                }
+                op(&home, d).await?
+            }
+            Cmd::Update {
+                id,
+                check,
+                attrib,
+                parm1,
+                parm2,
+                poll,
+                exec,
+            } => {
+                let changes: serde_json::Map<String, Value> = [
+                    ("command", check),
+                    ("attrib", attrib),
+                    ("parm1", parm1),
+                    ("parm2", parm2),
+                    ("poll", poll.map(|p| p.to_string())),
+                    ("action", exec),
+                ]
+                .into_iter()
+                .filter_map(|(k, v)| Some((k.to_string(), json!(v?))))
+                .collect();
+                op(&home, json!({"op": "update", "id": id, "changes": changes})).await?
+            }
+            Cmd::Alerts { id, follow } => return alerts(&home, &id, follow).await,
             Cmd::List => op(&home, json!({"op": "list"})).await?,
             Cmd::Where { id } => op(&home, json!({"op": "where", "id": id})).await?,
             Cmd::Snapshot { id } => {

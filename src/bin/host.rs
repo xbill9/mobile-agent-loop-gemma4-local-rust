@@ -48,6 +48,19 @@ struct Args {
     /// for more. Any adds the `exec` service. Hosts do not authenticate callers.
     #[arg(long)]
     allow: Vec<String>,
+    /// A file visiting monitors may look at; repeat for more.
+    #[arg(long)]
+    allow_file: Vec<String>,
+    /// An SNMP agent (HOST:PORT) visiting monitors may query; repeat for more.
+    #[arg(long)]
+    allow_snmp: Vec<String>,
+    #[arg(
+        long,
+        env = "SNMP_COMMUNITY",
+        default_value = "public",
+        hide_env_values = true
+    )]
+    snmp_community: String,
     /// Default: store/NAME beside Cargo.toml.
     #[arg(long)]
     store: Option<PathBuf>,
@@ -190,6 +203,9 @@ async fn main() -> anyhow::Result<()> {
         },
         max_rounds: a.max_rounds,
         allow: a.allow,
+        allow_file: a.allow_file,
+        allow_snmp: a.allow_snmp,
+        snmp_community: a.snmp_community,
     })?;
 
     let mut routes = Router::new()
@@ -224,7 +240,7 @@ async fn main() -> anyhow::Result<()> {
             skill_id: "aglet-host".into(),
             skill_name: "Host mobile agents".into(),
             skill_description: "Send a data part {\"op\": ...}: arrive, launch, retract, deactivate, \
-                                activate, clone, message, list, where, snapshot, report."
+                                activate, clone, message, update, list, where, snapshot, report."
                 .into(),
         },
         &format!("{}:{}", a.bind, a.port),

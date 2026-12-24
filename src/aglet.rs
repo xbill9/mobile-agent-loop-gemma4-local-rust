@@ -20,6 +20,7 @@ use serde_json::{Value, json};
 
 use crate::errand::Errand;
 use crate::gemma::{self, Turn};
+use crate::monitor::{Monitor, Reading, Subject};
 use crate::pipeline::{
     BuilderContext, Round, Verdict, builder_message, judge_message, researcher_message,
 };
@@ -51,6 +52,14 @@ pub trait Services: Sync {
     fn specs(&self) -> anyhow::Result<Value>;
     /// Run a command line this host allows.
     fn exec(&self, command: &str) -> impl Future<Output = anyhow::Result<Value>> + Send;
+    /// Look at a file, a process or an SNMP object. With a needle, a file's
+    /// reading carries its last line containing it.
+    fn observe(
+        &self,
+        subject: Subject,
+        attrib: &str,
+        needle: Option<&str>,
+    ) -> impl Future<Output = anyhow::Result<Reading>> + Send;
 }
 
 /// What the agent asks its host to do after a step.
@@ -61,6 +70,8 @@ pub enum Action {
     /// Stay here this many seconds, then step again. A control request
     /// (retract, clone, deactivate) or a message ends the wait early.
     Wait(u64),
+    /// Tell my home this, then step again here.
+    Alert(Value),
     /// Serialise me and send me to the host at `to`.
     Dispatch { to: String, reason: String },
     /// Done: report the result home and dispose of me.
@@ -82,6 +93,7 @@ pub enum Aglet {
     Course(CourseAglet),
     Tourist(Tourist),
     Errand(Errand),
+    Monitor(Monitor),
 }
 
 impl Aglet {
@@ -90,6 +102,7 @@ impl Aglet {
             Aglet::Course(_) => "course",
             Aglet::Tourist(_) => "tourist",
             Aglet::Errand(_) => "errand",
+            Aglet::Monitor(_) => "monitor",
         }
     }
 
@@ -105,6 +118,15 @@ impl Aglet {
             Aglet::Course(c) => c.step(id, mail, s).await,
             Aglet::Tourist(t) => Ok(t.step(mail, s)),
             Aglet::Errand(e) => Ok(e.step(mail, s).await),
+            Aglet::Monitor(m) => m.step(mail, s).await,
+        }
+    }
+
+    /// Change named fields of a running agent.
+    pub fn update(&mut self, changes: &Value) -> anyhow::Result<()> {
+        match self {
+            Aglet::Monitor(m) => m.update(changes),
+            a => anyhow::bail!("a {} agent has no fields to update", a.kind()),
         }
     }
 
@@ -114,6 +136,7 @@ impl Aglet {
             Aglet::Course(c) => c.status_line(),
             Aglet::Tourist(t) => t.status_line(),
             Aglet::Errand(e) => e.status_line(),
+            Aglet::Monitor(m) => m.status_line(),
         }
     }
 
@@ -123,6 +146,7 @@ impl Aglet {
             Aglet::Course(c) => c.result(),
             Aglet::Tourist(t) => json!({ "visits": t.visits, "postcards": t.postcards }),
             Aglet::Errand(e) => e.result(),
+            Aglet::Monitor(m) => m.result(),
         }
     }
 }
@@ -471,6 +495,7 @@ mod tests {
         url: &'static str,
         services: &'static [&'static str],
         verdicts: std::sync::Mutex<Vec<&'static str>>,
+        looks: std::sync::Mutex<u32>,
     }
 
     impl Services for Fake {
@@ -517,6 +542,21 @@ mod tests {
         async fn exec(&self, _c: &str) -> anyhow::Result<Value> {
             anyhow::bail!("not allowed here")
         }
+        /// Counts up by one on every look, from 1.
+        async fn observe(
+            &self,
+            _s: Subject,
+            _a: &str,
+            _n: Option<&str>,
+        ) -> anyhow::Result<Reading> {
+            let mut looks = self.looks.lock().unwrap();
+            *looks += 1;
+            Ok(Reading {
+                exists: true,
+                number: Some(f64::from(*looks)),
+                ..Default::default()
+            })
+        }
     }
 
     fn hosts(verdicts: Vec<&'static str>) -> Vec<Fake> {
@@ -524,6 +564,7 @@ mod tests {
             url,
             services,
             verdicts: std::sync::Mutex::new(verdicts.clone()),
+            looks: std::sync::Mutex::new(0),
         };
         vec![
             mk("http://home", &[]),
@@ -542,7 +583,7 @@ mod tests {
             let id = env.id.clone();
             let mut mail = std::mem::take(&mut env.mailbox);
             match env.agent.step(&id, &mut mail, at).await.unwrap() {
-                Action::Continue | Action::Wait(_) => {}
+                Action::Continue | Action::Wait(_) | Action::Alert(_) => {}
                 Action::Finish => return (route, env),
                 Action::Dispatch { to, .. } => {
                     let p = env.pack().unwrap();
@@ -683,5 +724,22 @@ mod tests {
         let r = env.agent.result();
         assert_eq!(r["summary"]["machines"], json!(["library"]));
         assert_eq!(r["outcomes"][1]["error"], "press does not offer 'specs'");
+    }
+
+    #[tokio::test]
+    async fn monitor_alerts_once_per_occurrence_and_comes_home() {
+        let spec = serde_json::from_value(json!({
+            "command": "process.maxmin", "attrib": "httpd", "parm1": "1", "parm2": "2", "poll": "1"
+        }))
+        .unwrap();
+        let m = Monitor::new("http://home", "http://press", spec, Some(5)).unwrap();
+        let env = Envelope::new("http://home", Aglet::Monitor(m));
+        let (route, env) = travel(env, &hosts(vec![])).await;
+        assert_eq!(route, ["http://home", "http://press", "http://home"]);
+        // Readings 1 to 5 against 1..2: out of range from the third on.
+        let r = env.agent.result();
+        assert_eq!(r["checks"], 5);
+        assert_eq!(r["alerts"].as_array().unwrap().len(), 1);
+        assert_eq!(r["alerts"][0]["kind"], "satisfied");
     }
 }

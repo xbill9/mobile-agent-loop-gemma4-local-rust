@@ -4,7 +4,7 @@
 //!
 //! A host is an A2A agent. Every operation is one message whose data part
 //! names it: `{"op": "arrive" | "retract" | "deactivate" | "activate" |
-//! "clone" | "message" | "launch" | "list" | "where" | "snapshot" | "report"}`.
+//! "clone" | "message" | "update" | "launch" | "list" | "where" | "snapshot" | "report"}`.
 //! A travelling agent rides in `arrive` as a JSON string with its SHA-256.
 //!
 //! Control requests (retract, deactivate, clone) and messages are queued and
@@ -30,6 +30,7 @@ use crate::aglet::{Action, Aglet, CourseAglet, Itinerary, Services, Tourist};
 use crate::envelope::{Envelope, Hop, Packed, now, unpack};
 use crate::errand::{Errand, Task};
 use crate::gemma::{self, Gemma, Turn};
+use crate::monitor::{Monitor, Reading, Spec, Subject};
 use crate::pipeline::{Verdict, parse_verdict, verdict_schema};
 use crate::wiki;
 
@@ -47,6 +48,11 @@ pub struct Config {
     pub max_rounds: usize,
     /// The exact command lines `exec` runs for a visiting agent.
     pub allow: Vec<String>,
+    /// The files and SNMP agents (`HOST:PORT`) a visiting monitor may look at.
+    pub allow_file: Vec<String>,
+    pub allow_snmp: Vec<String>,
+    /// For SNMPv2c. Kept by the host, so it never travels with an agent.
+    pub snmp_community: String,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -54,6 +60,8 @@ enum Control {
     Retract(String),
     Deactivate(Option<u64>),
     Clone,
+    /// Fields to change in the agent.
+    Update(Value),
 }
 
 struct Resident {
@@ -104,7 +112,12 @@ pub struct Location {
     pub at: String,
     pub handoffs: Vec<Handoff>,
     pub result: Option<Value>,
+    /// The latest alerts, oldest first.
+    pub alerts: Vec<Value>,
 }
+
+/// Alerts the registry keeps per agent.
+const MAX_ALERTS: usize = 50;
 
 pub struct Host {
     pub cfg: Config,
@@ -275,6 +288,7 @@ impl Host {
                 at: String::new(),
                 handoffs: Vec::new(),
                 result: None,
+                alerts: Vec::new(),
             });
             // Reports from different hosts race: the sender learns the
             // destination accepted only after the destination may already
@@ -297,6 +311,12 @@ impl Host {
                 loc.hops = ev.hops;
                 loc.at = ev.at.clone();
             }
+            if ev.event == "alert" {
+                if loc.alerts.len() == MAX_ALERTS {
+                    loc.alerts.remove(0);
+                }
+                loc.alerts.push(ev.detail.clone());
+            }
             if ev.event == "finished" {
                 loc.result = Some(ev.detail.clone());
             }
@@ -304,19 +324,22 @@ impl Host {
         let _ = self.events.send(ev);
     }
 
+    fn set_status(&self, env: &Envelope, status: &str) {
+        if let Some(r) = self.residents.lock().unwrap().get_mut(&env.id) {
+            r.status = status.into();
+            r.status_line = env.agent.status_line();
+            r.snapshot = env.clone();
+        }
+    }
+
     /// Controls and messages queued for an agent since its last step.
     fn take_queued(&self, env: &Envelope, status: &str) -> (Vec<Control>, Vec<String>) {
-        let mut residents = self.residents.lock().unwrap();
-        match residents.get_mut(&env.id) {
-            Some(r) => {
-                r.status = status.into();
-                r.status_line = env.agent.status_line();
-                r.snapshot = env.clone();
-                (
-                    std::mem::take(&mut r.controls),
-                    std::mem::take(&mut r.inbox),
-                )
-            }
+        self.set_status(env, status);
+        match self.residents.lock().unwrap().get_mut(&env.id) {
+            Some(r) => (
+                std::mem::take(&mut r.controls),
+                std::mem::take(&mut r.inbox),
+            ),
             None => (Vec::new(), Vec::new()),
         }
     }
@@ -351,6 +374,10 @@ impl Host {
                             .await;
                         self.admit(child);
                     }
+                    Control::Update(changes) => match env.agent.update(&changes) {
+                        Ok(()) => self.report(&env, "updated", changes).await,
+                        Err(e) => tracing::warn!(id = env.short_id(), "update refused: {e:#}"),
+                    },
                     Control::Retract(to) => {
                         self.dispatch(env, &to, "retracted").await;
                         return;
@@ -379,12 +406,14 @@ impl Host {
                 }
                 Ok(Action::Continue) => {}
                 Ok(Action::Wait(secs)) => {
-                    self.take_queued(&env, "waiting");
+                    // What was queued during the step stays queued and ends the wait.
+                    self.set_status(&env, "waiting");
                     let until = Instant::now() + Duration::from_secs(secs);
                     while Instant::now() < until && !self.has_queued(&id) {
                         tokio::time::sleep(Duration::from_millis(200)).await;
                     }
                 }
+                Ok(Action::Alert(detail)) => self.report(&env, "alert", detail).await,
                 Ok(Action::Dispatch { to, reason }) => {
                     if to == self.cfg.base {
                         continue;
@@ -666,12 +695,23 @@ impl Host {
                         let task = d.get("task").cloned().unwrap_or_default();
                         self.errand(stops, serde_json::from_value(task).context("bad task")?)
                     }
+                    "monitor" => {
+                        let spec = d.get("spec").cloned().unwrap_or_default();
+                        let spec: Spec = serde_json::from_value(spec).context("bad spec")?;
+                        let at = d.get("at").and_then(Value::as_str);
+                        Aglet::Monitor(Monitor::new(
+                            &self.cfg.base,
+                            at.unwrap_or(&self.cfg.itinerary.library),
+                            spec,
+                            data_secs(&d, "checks"),
+                        )?)
+                    }
                     k => bail!("unknown agent kind '{k}'"),
                 };
                 let env = self.launch(agent).await;
                 Ok(reply(format!("launched {}", env.id), json!({"id": env.id})))
             }
-            "retract" | "deactivate" | "clone" | "message" => {
+            "retract" | "deactivate" | "clone" | "message" | "update" => {
                 let id = &self.resolve(data_str(&d, "id")?);
                 let mut d = d.clone();
                 d["id"] = json!(id);
@@ -691,6 +731,14 @@ impl Host {
                     }
                     "deactivate" => (Some(Control::Deactivate(data_secs(&d, "secs"))), None),
                     "clone" => (Some(Control::Clone), None),
+                    "update" => {
+                        let changes = d.get("changes").cloned().unwrap_or_default();
+                        // Try it on a copy, so the caller hears of a bad change.
+                        if let Some(mut env) = self.snapshot(id) {
+                            env.agent.update(&changes)?;
+                        }
+                        (Some(Control::Update(changes)), None)
+                    }
                     _ => (None, Some(data_str(&d, "text")?.to_string())),
                 };
                 match self.is_resident(id).as_deref() {
@@ -835,5 +883,21 @@ impl Services for Host {
     async fn exec(&self, command: &str) -> anyhow::Result<Value> {
         tracing::info!(command, "exec");
         crate::exec::run(&self.cfg.allow, command).await
+    }
+
+    async fn observe(
+        &self,
+        subject: Subject,
+        attrib: &str,
+        needle: Option<&str>,
+    ) -> anyhow::Result<Reading> {
+        match subject {
+            Subject::File => crate::observe::file(&self.cfg.allow_file, attrib, needle),
+            Subject::Process if self.has("specs") => crate::observe::process(attrib),
+            Subject::Process => bail!("{} does not offer 'specs'", self.cfg.name),
+            Subject::Snmp => {
+                crate::observe::snmp(&self.cfg.allow_snmp, &self.cfg.snmp_community, attrib).await
+            }
+        }
     }
 }
