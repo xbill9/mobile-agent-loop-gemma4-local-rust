@@ -41,9 +41,13 @@ struct Args {
     /// Base URL other hosts use (default http://localhost:PORT).
     #[arg(long)]
     advertise: Option<String>,
-    /// Comma-separated: wikipedia, judge, publish.
+    /// Comma-separated: wikipedia, judge, publish, weather, specs.
     #[arg(long, value_delimiter = ',')]
     services: Vec<String>,
+    /// An exact command line visiting agents may run here, e.g. "df -h"; repeat
+    /// for more. Any adds the `exec` service. Hosts do not authenticate callers.
+    #[arg(long)]
+    allow: Vec<String>,
     /// Default: store/NAME beside Cargo.toml.
     #[arg(long)]
     store: Option<PathBuf>,
@@ -163,7 +167,11 @@ async fn main() -> anyhow::Result<()> {
         .unwrap_or_else(|| format!("http://localhost:{}", a.port))
         .trim_end_matches('/')
         .to_string();
-    let services: Vec<String> = a.services.into_iter().filter(|s| !s.is_empty()).collect();
+    let mut services: Vec<String> = a.services.into_iter().filter(|s| !s.is_empty()).collect();
+    services.retain(|s| s != "exec");
+    if !a.allow.is_empty() {
+        services.push("exec".into());
+    }
     let store = a.store.unwrap_or_else(|| {
         PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("store")
@@ -181,6 +189,7 @@ async fn main() -> anyhow::Result<()> {
             press: a.press,
         },
         max_rounds: a.max_rounds,
+        allow: a.allow,
     })?;
 
     let mut routes = Router::new()

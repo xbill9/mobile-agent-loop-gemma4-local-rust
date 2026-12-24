@@ -2,9 +2,9 @@
 # Start four mobile-agent hosts. Course agents travel between them; every model
 # call goes to Gemma 4 on llama-server at $GEMMA_API (start it first: make serve).
 #   home    :8000  web app, launches agents and tracks where they are
-#   library :8001  wikipedia
-#   review  :8002  judge
-#   press   :8003  publish
+#   library :8001  wikipedia, weather, specs, exec
+#   review  :8002  judge, specs, exec
+#   press   :8003  publish, specs, exec
 # NOLLM=1 skips the llama-server check (the tourist agents in scripts/mobility.sh use no model).
 cd "$(dirname "$0")"
 LOGS=$PWD/logs; mkdir -p "$LOGS"
@@ -24,9 +24,11 @@ start() {  # name port [host args...]
   PIDS+=($!)
 }
 start home 8000 --web
-start library 8001 --services wikipedia
-start review 8002 --services judge
-start press 8003 --services publish
+# Command lines visiting agents may run (aglet exec); hosts bind to 127.0.0.1.
+ALLOW=(--allow uptime --allow "uname -a" --allow "df -h" --allow "free -m")
+start library 8001 --services wikipedia,weather,specs "${ALLOW[@]}"
+start review 8002 --services judge,specs "${ALLOW[@]}"
+start press 8003 --services publish,specs "${ALLOW[@]}"
 for p in 8000 8001 8002 8003; do
   for i in $(seq 60); do curl -sf "http://localhost:$p/.well-known/agent-card.json" >/dev/null && break; sleep 0.5; done
 done

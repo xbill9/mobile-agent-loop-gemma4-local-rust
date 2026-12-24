@@ -4,6 +4,8 @@
 //!
 //!     aglet launch "Create a short course about the Erie Canal."
 //!     aglet tour http://localhost:8001 http://localhost:8002 --linger 10
+//!     aglet hello [--name X] [URL...]   aglet weather CITY   aglet specs [URL...]
+//!     aglet exec "df -h" [URL...]       (only command lines the host allows)
 //!     aglet list | where ID | snapshot ID | wait ID
 //!     aglet retract ID | clone ID | deactivate ID [--secs N] | activate ID [--host URL]
 //!     aglet message ID "text"          (a course agent reads "stop" as: build from what you have)
@@ -13,6 +15,7 @@ use std::time::{Duration, Instant};
 use anyhow::bail;
 use clap::{Parser, Subcommand};
 use mobile_agent_loop::a2a_util::Remote;
+use mobile_agent_loop::errand::Task;
 use serde_json::{Value, json};
 
 #[derive(Parser)]
@@ -25,6 +28,9 @@ struct Args {
         global = true
     )]
     home: String,
+    /// hello, weather, specs, exec: print the registry entry as JSON.
+    #[arg(long, global = true)]
+    json: bool,
     #[command(subcommand)]
     cmd: Cmd,
 }
@@ -40,6 +46,28 @@ enum Cmd {
         stops: Vec<String>,
         #[arg(long, default_value_t = 0)]
         linger: u64,
+    },
+    /// Greet from each host (default: library, review, press).
+    Hello {
+        stops: Vec<String>,
+        #[arg(long, default_value = "World")]
+        name: String,
+    },
+    /// Fetch a city's current weather from the library host.
+    Weather {
+        city: String,
+        /// Host that offers `weather`.
+        #[arg(long)]
+        at: Option<String>,
+    },
+    /// Collect each host's system specs, under their SNMP object names.
+    Specs {
+        stops: Vec<String>,
+    },
+    /// Run a command line on each host that allows it.
+    Exec {
+        command: String,
+        stops: Vec<String>,
     },
     List,
     Where {
@@ -86,6 +114,116 @@ async fn op(url: &str, data: Value) -> anyhow::Result<Value> {
     Ok(r.data.unwrap_or(json!({"text": r.text})))
 }
 
+/// Poll the home registry until the agent finishes. With `held_is_error`, an
+/// agent that was put to disk on the way (a host was unreachable) ends the wait.
+async fn wait(home: &str, id: &str, secs: u64, held_is_error: bool) -> anyhow::Result<Value> {
+    let until = Instant::now() + Duration::from_secs(secs);
+    loop {
+        let v = op(home, json!({"op": "where", "id": id})).await?;
+        if v["last_event"] == "finished" {
+            return Ok(v);
+        }
+        if held_is_error && v["last_event"] == "deactivated" {
+            bail!(
+                "agent {id} is held at {}; that host's log says why",
+                v["host"]
+            );
+        }
+        if Instant::now() > until {
+            bail!("timed out; last seen: {v}");
+        }
+        tokio::time::sleep(Duration::from_millis(if held_is_error { 50 } else { 500 })).await;
+    }
+}
+
+/// A JSON value as plain text; strings without their quotes.
+fn plain(v: &Value) -> String {
+    match v {
+        Value::String(s) => s.clone(),
+        Value::Number(n) => n.as_f64().unwrap_or_default().to_string(),
+        Value::Null => "-".into(),
+        v => v.to_string(),
+    }
+}
+
+fn show(task: &Task, v: &Value) {
+    match task {
+        Task::Hello { .. } => println!("{}", plain(v)),
+        Task::Weather { .. } => println!(
+            "{}, {}: {}, {} °C, humidity {}%, wind {} km/h ({} local)",
+            plain(&v["place"]),
+            plain(&v["country"]),
+            plain(&v["sky"]),
+            plain(&v["temperature_c"]),
+            plain(&v["humidity_pct"]),
+            plain(&v["wind_kmh"]),
+            plain(&v["local_time"]),
+        ),
+        Task::Specs => {
+            for b in v.as_array().into_iter().flatten() {
+                println!(
+                    "  {:<22} {:<18} {}",
+                    plain(&b["oid"]),
+                    plain(&b["name"]),
+                    plain(&b["value"])
+                );
+            }
+        }
+        Task::Exec { .. } => {
+            print!("{}{}", plain(&v["stdout"]), plain(&v["stderr"]));
+            if v["exit"].as_f64() != Some(0.0) {
+                println!("(exit {})", plain(&v["exit"]));
+            }
+        }
+    }
+}
+
+/// Launch an errand, wait for it to come home and print what it brought.
+/// Fails if any stop did.
+async fn errand(home: &str, stops: Vec<String>, task: Task, raw: bool) -> anyhow::Result<()> {
+    let launched = op(
+        home,
+        json!({"op": "launch", "kind": "errand", "stops": stops, "task": task}),
+    )
+    .await?;
+    let id = plain(&launched["id"]);
+    let done = wait(home, &id, 120, true).await?;
+    let result = &done["result"]["result"];
+    let outcomes = result["outcomes"].as_array().cloned().unwrap_or_default();
+    if raw {
+        println!("{}", serde_json::to_string_pretty(&done)?);
+    } else {
+        for o in &outcomes {
+            if matches!(task, Task::Specs | Task::Exec { .. }) {
+                println!("== {} ({})", plain(&o["host"]), plain(&o["url"]));
+            }
+            match o["error"].as_str() {
+                Some(e) => println!("error: {e}"),
+                None => show(&task, &o["value"]),
+            }
+        }
+        if let Some(s) = result.get("summary") {
+            println!(
+                "== {} hosts read, on machines {}",
+                plain(&s["hosts_read"]),
+                plain(&s["machines"])
+            );
+            for k in ["highest_load1", "lowest_mem_available_kb"] {
+                println!(
+                    "  {k}: {} at {}",
+                    plain(&s[k]["value"]),
+                    plain(&s[k]["host"])
+                );
+            }
+        }
+    }
+    let failed = outcomes.iter().filter(|o| o["error"].is_string()).count();
+    if failed > 0 {
+        bail!("{failed} of {} stops failed", outcomes.len());
+    }
+    Ok(())
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let a = Args::parse();
@@ -104,6 +242,17 @@ async fn main() -> anyhow::Result<()> {
                 json!({"op": "launch", "kind": "tourist", "stops": stops, "linger_secs": linger}),
             )
             .await?,
+            Cmd::Hello { stops, name } => {
+                return errand(&home, stops, Task::Hello { name }, a.json).await;
+            }
+            Cmd::Weather { city, at } => {
+                let stops = at.into_iter().collect();
+                return errand(&home, stops, Task::Weather { city }, a.json).await;
+            }
+            Cmd::Specs { stops } => return errand(&home, stops, Task::Specs, a.json).await,
+            Cmd::Exec { command, stops } => {
+                return errand(&home, stops, Task::Exec { command }, a.json).await;
+            }
             Cmd::List => op(&home, json!({"op": "list"})).await?,
             Cmd::Where { id } => op(&home, json!({"op": "where", "id": id})).await?,
             Cmd::Snapshot { id } => {
@@ -132,19 +281,7 @@ async fn main() -> anyhow::Result<()> {
             Cmd::Message { id, text } => {
                 op(&home, json!({"op": "message", "id": id, "text": text})).await?
             }
-            Cmd::Wait { id, timeout } => {
-                let until = Instant::now() + Duration::from_secs(timeout);
-                loop {
-                    let v = op(&home, json!({"op": "where", "id": id})).await?;
-                    if v["last_event"] == "finished" {
-                        break v;
-                    }
-                    if Instant::now() > until {
-                        bail!("timed out; last seen: {v}");
-                    }
-                    tokio::time::sleep(Duration::from_millis(500)).await;
-                }
-            }
+            Cmd::Wait { id, timeout } => wait(&home, &id, timeout, false).await?,
         };
     println!("{}", serde_json::to_string_pretty(&out)?);
     Ok(())

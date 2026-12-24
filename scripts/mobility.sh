@@ -73,7 +73,8 @@ check "lingering at review" at "$id" review
 check "deactivated at review" wait_for "$id" '.host + " " + .last_event' "review deactivated" 10
 check "stored on review's disk" test -f "store/review/$id.json"
 fuser -k 8002/tcp > /dev/null 2>&1; sleep 1
-target/release/host --name review --port 8002 --services judge >> logs/review.log 2>&1 &
+target/release/host --name review --port 8002 --services judge,specs --allow uptime \
+  --allow "uname -a" --allow "df -h" --allow "free -m" >> logs/review.log 2>&1 &
 for _ in $(seq 40); do curl -sf $R/.well-known/agent-card.json > /dev/null && break; sleep 0.25; done
 check "restarted host lists it as deactivated" \
   test "$(curl -s $R/aglets | jq -r --arg i "$id" '.residents[] | select(.id==$i) | .status')" = deactivated

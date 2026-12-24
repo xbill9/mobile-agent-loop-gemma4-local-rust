@@ -18,6 +18,7 @@ use anyhow::Context;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use crate::errand::Errand;
 use crate::gemma::{self, Turn};
 use crate::pipeline::{
     BuilderContext, Round, Verdict, builder_message, judge_message, researcher_message,
@@ -44,6 +45,12 @@ pub trait Services: Sync {
         id: &str,
         course: &str,
     ) -> impl Future<Output = anyhow::Result<String>> + Send;
+    /// Current weather in a city.
+    fn weather(&self, city: &str) -> impl Future<Output = anyhow::Result<Value>> + Send;
+    /// Specs of the machine this host runs on.
+    fn specs(&self) -> anyhow::Result<Value>;
+    /// Run a command line this host allows.
+    fn exec(&self, command: &str) -> impl Future<Output = anyhow::Result<Value>> + Send;
 }
 
 /// What the agent asks its host to do after a step.
@@ -60,7 +67,7 @@ pub enum Action {
     Finish,
 }
 
-fn go(to: &str, reason: &str) -> Action {
+pub(crate) fn go(to: &str, reason: &str) -> Action {
     Action::Dispatch {
         to: to.to_string(),
         reason: reason.to_string(),
@@ -74,6 +81,7 @@ fn go(to: &str, reason: &str) -> Action {
 pub enum Aglet {
     Course(CourseAglet),
     Tourist(Tourist),
+    Errand(Errand),
 }
 
 impl Aglet {
@@ -81,6 +89,7 @@ impl Aglet {
         match self {
             Aglet::Course(_) => "course",
             Aglet::Tourist(_) => "tourist",
+            Aglet::Errand(_) => "errand",
         }
     }
 
@@ -95,6 +104,7 @@ impl Aglet {
         match self {
             Aglet::Course(c) => c.step(id, mail, s).await,
             Aglet::Tourist(t) => Ok(t.step(mail, s)),
+            Aglet::Errand(e) => Ok(e.step(mail, s).await),
         }
     }
 
@@ -103,6 +113,7 @@ impl Aglet {
         match self {
             Aglet::Course(c) => c.status_line(),
             Aglet::Tourist(t) => t.status_line(),
+            Aglet::Errand(e) => e.status_line(),
         }
     }
 
@@ -111,6 +122,7 @@ impl Aglet {
         match self {
             Aglet::Course(c) => c.result(),
             Aglet::Tourist(t) => json!({ "visits": t.visits, "postcards": t.postcards }),
+            Aglet::Errand(e) => e.result(),
         }
     }
 }
@@ -452,6 +464,7 @@ impl Tourist {
 mod tests {
     use super::*;
     use crate::envelope::{Envelope, unpack};
+    use crate::errand::Task;
 
     /// A host that offers the given services and canned model replies.
     struct Fake {
@@ -494,6 +507,15 @@ mod tests {
         }
         async fn publish(&self, id: &str, _c: &str) -> anyhow::Result<String> {
             Ok(format!("published/{id}.md"))
+        }
+        async fn weather(&self, city: &str) -> anyhow::Result<Value> {
+            Ok(json!({"place": city}))
+        }
+        fn specs(&self) -> anyhow::Result<Value> {
+            Ok(json!([{"name": "sysName", "value": self.host_name()}]))
+        }
+        async fn exec(&self, _c: &str) -> anyhow::Result<Value> {
+            anyhow::bail!("not allowed here")
         }
     }
 
@@ -619,5 +641,47 @@ mod tests {
         };
         assert_eq!(t.visits.len(), 2);
         assert_eq!(t.postcards, ["hello"]);
+    }
+
+    fn errand(stops: &[&str], task: Task) -> Envelope {
+        let stops = stops.iter().map(|s| s.to_string()).collect();
+        Envelope::new(
+            "http://home",
+            Aglet::Errand(Errand::new("http://home", stops, task)),
+        )
+    }
+
+    #[tokio::test]
+    async fn hello_greets_at_every_stop_and_returns() {
+        let task = Task::Hello {
+            name: "World".into(),
+        };
+        // The trailing slash must not send it in circles.
+        let env = errand(&["http://library/", "http://press"], task);
+        let (route, env) = travel(env, &hosts(vec![])).await;
+        assert_eq!(
+            route,
+            [
+                "http://home",
+                "http://library",
+                "http://press",
+                "http://home"
+            ]
+        );
+        let r = env.agent.result();
+        assert_eq!(r["outcomes"][0]["value"], "Hello, World! From library.");
+        assert_eq!(r["outcomes"][1]["value"], "Hello, World! From press.");
+    }
+
+    #[tokio::test]
+    async fn a_host_without_the_service_is_an_outcome_not_a_dead_end() {
+        let mut fleet = hosts(vec![]);
+        fleet[1].services = &["specs"];
+        let env = errand(&["http://library", "http://press"], Task::Specs);
+        let (route, env) = travel(env, &fleet).await;
+        assert_eq!(route.len(), 4);
+        let r = env.agent.result();
+        assert_eq!(r["summary"]["machines"], json!(["library"]));
+        assert_eq!(r["outcomes"][1]["error"], "press does not offer 'specs'");
     }
 }

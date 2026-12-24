@@ -21,7 +21,7 @@ Measured on host `pika`: Core i5-1340P, Iris Xe, rustc 1.100.1, a2a-lf 0.4.4, a2
 
 The agent leaves home at about 700 bytes and arrives home with its research, verdict and course at about 13.5 KB. Moving it costs milliseconds; the run time is the model's. The other four topics in `make smoke` are not run yet.
 
-**17 unit tests** cover the envelope, judge verdicts, course scoring, the Gemma client, the Wikipedia tool, and whole agent journeys over fake hosts that serialise the agent at every hop.
+**24 unit tests** cover the envelope, judge verdicts, course scoring, the Gemma client, the Wikipedia tool, the specs parser and summary, the command allow list, and whole agent journeys over fake hosts that serialise the agent at every hop.
 
 ---
 
@@ -30,15 +30,38 @@ The agent leaves home at about 700 bytes and arrives home with its research, ver
 | Host | Port | Service it offers visiting agents |
 | :--- | ---: | :--- |
 | `home` | 8000 | Web app, launches agents, keeps the registry of where each one is |
-| `library` | 8001 | `wikipedia`: search, introductions of the top three articles |
+| `library` | 8001 | `wikipedia`: search, introductions of the top three articles; `weather`: Open-Meteo, no key |
 | `review` | 8002 | `judge`: a pass/fail verdict constrained by a JSON schema |
 | `press` | 8003 | `publish`: stores the finished course |
+| library, review, press | | `specs`: system specs from `/proc`; `exec`: allowed command lines |
 | llama-server | 8080 | Gemma 4, OpenAI-compatible API |
 
 - **An agent is a state machine.** Each `step` does one unit of work with the services of the host it is on and returns `Continue`, `Wait`, `Dispatch` or `Finish`. It is serialised only between steps, so a control request reaches it there.
 - **State travels; code does not.** The envelope is JSON with a SHA-256 digest, a wire version, and limits of 1 MiB and 64 hops. Its `kind` tag picks the behaviour on arrival, so every host is built with the same agent types.
 - **Every host is an A2A agent.** Each operation is one message whose data part names it: `arrive`, `retract`, `clone`, `message`, `deactivate`, `activate`, `launch`, `list`, `where`, `snapshot`, `report`. The home host forwards requests for an agent to wherever the registry last saw it.
 - **The course agent loops.** Research, then judge; a failed verdict sends it back to the library, up to `MAX_ROUNDS` (default 3). Sending it the message `stop` makes it build from what it has.
+
+---
+
+#### Sample Agents
+
+Four small agents that use no model. Each visits its stops (library, review and press unless you name others), does one task at each, and carries the outcomes home. With the hosts going (`make run-nollm`), `make samples` runs all four.
+
+```bash
+target/release/aglet hello --name World
+target/release/aglet weather London
+target/release/aglet specs
+target/release/aglet exec "df -h" http://localhost:8001 http://localhost:8003
+```
+
+- **`hello`** greets from every host. It needs no service, so it is the smallest agent to copy (`src/errand.rs`).
+- **`weather`** goes to the library host, which offers Open-Meteo, and brings back the current conditions.
+- **`specs`** collects each machine's specs under their SNMP object names and OIDs (`sysDescr`, `sysUpTime`, `sysName`, `ifNumber`, `hrSystemUptime`, `hrSystemProcesses`, `hrMemorySize`), plus free memory, CPUs and load. The agent also computes a summary: the machines seen, the highest load and the least free memory. The values come from Linux `/proc`; no SNMP is spoken.
+- **`exec`** is a remote executor. A host runs only the exact command lines it was started with (`host --allow "df -h"`), without a shell, for at most 10 seconds, and returns up to 16 KiB of each output stream.
+
+A refusal at one host is recorded as that stop's outcome and the agent travels on. The command then exits with status 1. `--json` prints the full registry entry.
+
+⚠️ Hosts do not authenticate callers. They bind to 127.0.0.1 by default; before using `--bind` with another address, choose `--allow` and `--services` with that in mind.
 
 ---
 
@@ -54,6 +77,7 @@ make run            # build, then the four hosts; web app at http://localhost:80
 make smoke          # in a second terminal: six course agents, scored by code
 make run-nollm      # the hosts without a model ...
 make mobility       # ... and the 24 mobility checks against them
+make samples        # ... and the four sample agents
 make check          # fmt, clippy -D warnings, unit tests
 make stop
 ```

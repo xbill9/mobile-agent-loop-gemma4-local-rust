@@ -7,7 +7,7 @@ TOPICS = "the history of the Erie Canal" "how vaccines train the immune system" 
   "the basics of photosynthesis" "the French Revolution" "how TCP congestion control works" \
   "the life cycle of stars"
 
-.PHONY: help build serve stop run run-nollm mobility smoke lint test check
+.PHONY: help build serve stop run run-nollm mobility samples smoke lint test check
 
 help:
 	@echo "make build          cargo build --release (host, aglet CLI, smoke)"
@@ -16,6 +16,7 @@ help:
 	@echo "make run            build, then start the hosts: home :8000 (web), library :8001, review :8002, press :8003"
 	@echo "make run-nollm      the same without a model, for make mobility"
 	@echo "make mobility       with the hosts going: dispatch, retract, clone, message, deactivate/restart/activate"
+	@echo "make samples        with the hosts going: hello, weather, specs and exec agents"
 	@echo "make smoke          with make run going: six course agents, scored by code"
 	@echo "make lint | test | check"
 
@@ -39,6 +40,13 @@ run-nollm: build
 
 mobility:
 	scripts/mobility.sh
+
+CITY ?= London
+samples:
+	target/release/aglet hello
+	target/release/aglet weather "$(CITY)"
+	target/release/aglet specs
+	target/release/aglet exec uptime
 
 smoke:
 	target/release/smoke $(TOPICS)

@@ -10,9 +10,13 @@
 pub mod a2a_util;
 pub mod aglet;
 pub mod envelope;
+pub mod errand;
+pub mod exec;
 pub mod gemma;
 pub mod host;
 pub mod pipeline;
+pub mod specs;
+pub mod weather;
 pub mod wiki;
 
 /// Env var with a default; an empty value counts as unset.

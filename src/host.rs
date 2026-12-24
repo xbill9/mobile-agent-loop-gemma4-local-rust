@@ -28,6 +28,7 @@ use tokio::sync::{broadcast, mpsc};
 use crate::a2a_util::{Remote, Reply};
 use crate::aglet::{Action, Aglet, CourseAglet, Itinerary, Services, Tourist};
 use crate::envelope::{Envelope, Hop, Packed, now, unpack};
+use crate::errand::{Errand, Task};
 use crate::gemma::{self, Gemma, Turn};
 use crate::pipeline::{Verdict, parse_verdict, verdict_schema};
 use crate::wiki;
@@ -36,13 +37,16 @@ pub struct Config {
     pub name: String,
     /// Base URL other hosts reach this one at.
     pub base: String,
-    /// What this host offers visiting agents: `wikipedia`, `judge`, `publish`.
+    /// What this host offers visiting agents: `wikipedia`, `judge`, `publish`,
+    /// `weather`, `specs`, `exec`.
     pub services: Vec<String>,
     /// Where deactivated agents and published courses are written.
     pub store: PathBuf,
     /// The course agent's itinerary when launched here (`home` is `base`).
     pub itinerary: Itinerary,
     pub max_rounds: usize,
+    /// The exact command lines `exec` runs for a visiting agent.
+    pub allow: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -104,6 +108,7 @@ pub struct Location {
 
 pub struct Host {
     pub cfg: Config,
+    started: Instant,
     gemma: Gemma,
     http: reqwest::Client,
     residents: Mutex<HashMap<String, Resident>>,
@@ -147,6 +152,7 @@ impl Host {
         let (spawn_tx, mut spawn_rx) = mpsc::unbounded_channel::<Envelope>();
         let host = Arc::new(Self {
             cfg,
+            started: Instant::now(),
             gemma: Gemma::from_env(),
             http: reqwest::Client::new(),
             residents: Mutex::new(HashMap::new()),
@@ -516,6 +522,19 @@ impl Host {
         Aglet::Tourist(Tourist::new(&self.cfg.base, stops, linger_secs))
     }
 
+    /// With no stops given, a weather errand goes to the library host and any
+    /// other visits library, review and press.
+    pub fn errand(&self, mut stops: Vec<String>, task: Task) -> Aglet {
+        if stops.is_empty() {
+            let i = &self.cfg.itinerary;
+            stops.push(i.library.clone());
+            if !matches!(task, Task::Weather { .. }) {
+                stops.extend([i.review.clone(), i.press.clone()]);
+            }
+        }
+        Aglet::Errand(Errand::new(&self.cfg.base, stops, task))
+    }
+
     /// Accept a unique prefix of an id known here (resident, stored or in
     /// the registry), so ids can be typed short.
     fn resolve(&self, id: &str) -> String {
@@ -631,19 +650,22 @@ impl Host {
                 Ok(reply("ok", json!({"ok": true})))
             }
             "launch" => {
+                let stops: Vec<String> = d
+                    .get("stops")
+                    .and_then(Value::as_array)
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(|s| s.as_str().map(String::from))
+                            .collect()
+                    })
+                    .unwrap_or_default();
                 let agent = match d.get("kind").and_then(Value::as_str).unwrap_or("course") {
                     "course" => self.course(data_str(&d, "request")?),
-                    "tourist" => self.tourist(
-                        d.get("stops")
-                            .and_then(Value::as_array)
-                            .map(|a| {
-                                a.iter()
-                                    .filter_map(|s| s.as_str().map(String::from))
-                                    .collect()
-                            })
-                            .unwrap_or_default(),
-                        data_secs(&d, "linger_secs").unwrap_or(0),
-                    ),
+                    "tourist" => self.tourist(stops, data_secs(&d, "linger_secs").unwrap_or(0)),
+                    "errand" => {
+                        let task = d.get("task").cloned().unwrap_or_default();
+                        self.errand(stops, serde_json::from_value(task).context("bad task")?)
+                    }
                     k => bail!("unknown agent kind '{k}'"),
                 };
                 let env = self.launch(agent).await;
@@ -800,5 +822,18 @@ impl Services for Host {
         let path = self.cfg.store.join("published").join(format!("{id}.md"));
         std::fs::write(&path, course)?;
         Ok(format!("{}:{}", self.cfg.name, path.display()))
+    }
+
+    async fn weather(&self, city: &str) -> anyhow::Result<Value> {
+        crate::weather::current(&self.http, city).await
+    }
+
+    fn specs(&self) -> anyhow::Result<Value> {
+        crate::specs::collect(self.started.elapsed())
+    }
+
+    async fn exec(&self, command: &str) -> anyhow::Result<Value> {
+        tracing::info!(command, "exec");
+        crate::exec::run(&self.cfg.allow, command).await
     }
 }
